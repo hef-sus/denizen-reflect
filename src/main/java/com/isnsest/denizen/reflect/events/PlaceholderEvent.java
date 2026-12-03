@@ -65,12 +65,12 @@ public class PlaceholderEvent extends ScriptEvent {
         };
     }
 
-    public static String runPlaceholder(String id, String params, OfflinePlayer player) {
+    public static synchronized String runPlaceholder(String id, String params, OfflinePlayer player) {
 
         instance.determination = null;
         instance.id = id;
         instance.params = params;
-        if (player != null) { instance.player = new PlayerTag(player); }
+        instance.player = player != null ? new PlayerTag(player) : null;
 
         instance.fire();
         return instance.determination;
