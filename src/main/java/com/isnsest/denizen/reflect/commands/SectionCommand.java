@@ -11,6 +11,7 @@ import com.denizenscript.denizencore.scripts.queues.ScriptQueue;
 import com.denizenscript.denizencore.scripts.commands.BracedCommand;
 import com.denizenscript.denizencore.tags.TagContext;
 import com.denizenscript.denizencore.utilities.ScriptUtilities;
+import com.isnsest.denizen.reflect.util.DenizenMSupport;
 
 import static com.isnsest.denizen.reflect.engine.JavaExpressionEngine.wrapObject;
 
@@ -53,9 +54,8 @@ public class SectionCommand extends BracedCommand {
         public MapTag defMap;
         public ListTag definitions;
 
-        @SuppressWarnings("unused")
-        public ScriptQueue run(ContextSource contextSource, Object... def) {
-            Consumer<ScriptQueue> configure = (queue) -> {
+        private Consumer<ScriptQueue> makeConfigure(Object[] def, Consumer<ScriptQueue> extra) {
+            return (queue) -> {
                 queue.definitions = defMap.duplicate();
                 if (def != null) {
                     int i = 0;
@@ -65,13 +65,32 @@ public class SectionCommand extends BracedCommand {
                         i++;
                     }
                 }
+                if (extra != null) {
+                    extra.accept(queue);
+                }
             };
+        }
 
+        @SuppressWarnings("unused")
+        public ScriptQueue run(ContextSource contextSource, Object... def) {
             if (contextSource == null) {
                 contextSource = this.contextSource;
             }
 
-            return ScriptUtilities.createAndStartQueueArbitrary(queueId, directEntries, entryData, contextSource, configure);
+            return ScriptUtilities.createAndStartQueueArbitrary(queueId, directEntries, entryData, contextSource, makeConfigure(def, null));
+        }
+
+        /**
+         * Runs the section as a DenizenM async queue with its own entry data, without touching shared state,
+         * so it is safe to call concurrently and from any thread. Requires {@link DenizenMSupport#isAvailable()}.
+         *
+         * @param extra extra configuration applied to the queue before it starts (eg a completion callback), or null.
+         */
+        public ScriptQueue runAsync(ScriptEntryData data, ContextSource contextSource, Consumer<ScriptQueue> extra, Object... def) throws Exception {
+            if (contextSource == null) {
+                contextSource = this.contextSource;
+            }
+            return DenizenMSupport.startArbitraryAsync(queueId, directEntries, data, contextSource, makeConfigure(def, extra));
         }
 
     }
