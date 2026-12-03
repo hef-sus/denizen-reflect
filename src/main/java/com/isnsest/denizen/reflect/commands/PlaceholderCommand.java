@@ -20,6 +20,7 @@ import me.clip.placeholderapi.events.ExpansionsLoadedEvent;
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import com.isnsest.denizen.reflect.DenizenReflect;
 import com.isnsest.denizen.reflect.events.PlaceholderEvent;
+import com.isnsest.denizen.reflect.util.DenizenMSupport;
 import com.denizenscript.denizencore.utilities.debugging.Debug;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
@@ -29,8 +30,11 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 public class PlaceholderCommand extends AbstractCommand implements Listener {
 
@@ -60,10 +64,14 @@ public class PlaceholderCommand extends AbstractCommand implements Listener {
     // By default the placeholder is evaluated on whichever thread PlaceholderAPI requests it from, which is usually the main thread.
     // Use the 'async' option to evaluate the placeholder's executor off the main thread instead, so slow scripts don't lag the server.
     //
+    // When running on DenizenM, section and task script executors run as DenizenM async queues:
+    // anything that isn't safe off-thread (like reading the held item) is handed to the main thread automatically,
+    // so the script stays correct. Without DenizenM, or for 'event' and tag executors, the placeholder is evaluated on a plain
+    // async thread, so only use thread-safe tags and commands in it.
+    //
     // PlaceholderAPI expects an immediate answer, so an async placeholder requested from the main thread
     // returns the most recently computed value (an empty text until the first computation finishes)
-    // and refreshes it in the background. If it is requested from a non-main thread, it is evaluated right away on that thread.
-    // Async placeholders run their script off the main thread, so only use thread-safe tags and commands in them.
+    // and refreshes it in the background. If it is requested from a non-main thread, that thread waits (up to 5 seconds) for the fresh value.
     //
     // @Usage
     // Use to create placeholder %test%.
@@ -133,6 +141,7 @@ public class PlaceholderCommand extends AbstractCommand implements Listener {
         Object executor;
         boolean async = false;
 
+        private static final int ASYNC_WAIT_SECONDS = 5;
         private static final int CACHE_PRUNE_SIZE = 256;
         private static final long CACHE_EXPIRE_MS = 5 * 60 * 1000L;
 
@@ -164,8 +173,24 @@ public class PlaceholderCommand extends AbstractCommand implements Listener {
 
         @Override
         public String onRequest(OfflinePlayer player, @NotNull String params) {
-            if (!async || !Bukkit.isPrimaryThread()) {
-                // Sync placeholder, or already requested from a non-main thread: evaluate right here.
+            if (!async) {
+                return compute(player, params);
+            }
+
+            boolean viaQueue = usesAsyncQueue();
+
+            if (!Bukkit.isPrimaryThread()) {
+                // Not the main thread, so waiting here is fine.
+                if (viaQueue) {
+                    CompletableFuture<String> future = new CompletableFuture<>();
+                    startAsyncQueue(player, params, future::complete);
+                    try {
+                        return future.get(ASYNC_WAIT_SECONDS, TimeUnit.SECONDS);
+                    } catch (Exception e) {
+                        Debug.echoError("Async placeholder '" + identifier + "' did not finish in " + ASYNC_WAIT_SECONDS + " seconds.");
+                        return null;
+                    }
+                }
                 return compute(player, params);
             }
 
@@ -176,21 +201,82 @@ public class PlaceholderCommand extends AbstractCommand implements Listener {
             entry.lastAccess = System.currentTimeMillis();
 
             if (entry.running.compareAndSet(false, true)) {
-                Bukkit.getScheduler().runTaskAsynchronously(DenizenReflect.getInstance(), () -> {
-                    try {
-                        entry.value = compute(player, params);
-                    } catch (Throwable t) {
-                        Debug.echoError("Error while evaluating async placeholder '" + identifier + "':");
-                        Debug.echoError(t);
-                    } finally {
+                if (viaQueue) {
+                    startAsyncQueue(player, params, result -> {
+                        entry.value = result;
                         entry.running.set(false);
-                    }
-                });
+                    });
+                } else {
+                    Bukkit.getScheduler().runTaskAsynchronously(DenizenReflect.getInstance(), () -> {
+                        try {
+                            entry.value = compute(player, params);
+                        } catch (Throwable t) {
+                            Debug.echoError("Error while evaluating async placeholder '" + identifier + "':");
+                            Debug.echoError(t);
+                        } finally {
+                            entry.running.set(false);
+                        }
+                    });
+                }
             }
             pruneCache();
 
             String value = entry.value;
             return value != null ? value : "";
+        }
+
+        /** Whether this placeholder's executor can run as a DenizenM async queue. */
+        private boolean usesAsyncQueue() {
+            return DenizenMSupport.isAvailable()
+                    && (executor instanceof SectionCommand.Section || executor instanceof TaskScriptContainer);
+        }
+
+        /**
+         * Starts the executor as a DenizenM async queue. {@code onDone} is called exactly once with the
+         * last determination (or null), on whichever thread finishes the queue.
+         */
+        private void startAsyncQueue(OfflinePlayer player, String params, Consumer<String> onDone) {
+            ContextSource.SimpleMap contextSource = buildContext(params);
+            ScriptEntryData data = new BukkitScriptEntryData(new PlayerTag(player), null);
+            AtomicBoolean done = new AtomicBoolean(false);
+            Consumer<ScriptQueue> configure = queue -> queue.callBack(() -> {
+                String result = null;
+                if (queue.determinations != null && !queue.determinations.isEmpty()) {
+                    result = queue.determinations.getLast();
+                }
+                if (done.compareAndSet(false, true)) {
+                    onDone.accept(result);
+                }
+            });
+
+            try {
+                ScriptQueue queue;
+                if (executor instanceof SectionCommand.Section section) {
+                    queue = section.runAsync(data, contextSource, configure);
+                } else {
+                    queue = DenizenMSupport.startContainerAsync((TaskScriptContainer) executor, "script", data, contextSource, configure);
+                }
+                // Nothing to run (empty script): the queue never started, so its callback will never fire.
+                if (queue == null || (!queue.is_started && !queue.isStopped)) {
+                    if (done.compareAndSet(false, true)) {
+                        onDone.accept(null);
+                    }
+                }
+            } catch (Throwable t) {
+                Debug.echoError("Error while starting async placeholder '" + identifier + "':");
+                Debug.echoError(t);
+                if (done.compareAndSet(false, true)) {
+                    onDone.accept(null);
+                }
+            }
+        }
+
+        private ContextSource.SimpleMap buildContext(String params) {
+            ContextSource.SimpleMap contextSource = new ContextSource.SimpleMap();
+            contextSource.contexts = new HashMap<>();
+            contextSource.contexts.put("id", new ElementTag(identifier));
+            contextSource.contexts.put("params", new ElementTag(params));
+            return contextSource;
         }
 
         public void clearCache() {
@@ -207,10 +293,7 @@ public class PlaceholderCommand extends AbstractCommand implements Listener {
 
         private String compute(OfflinePlayer player, String params) {
 
-            ContextSource.SimpleMap contextSource = new ContextSource.SimpleMap();
-            contextSource.contexts = new HashMap<>();
-            contextSource.contexts.put("id", new ElementTag(identifier));
-            contextSource.contexts.put("params", new ElementTag(params));
+            ContextSource.SimpleMap contextSource = buildContext(params);
 
             ScriptEntryData scriptEntryData = new BukkitScriptEntryData(new PlayerTag(player), null);
 
@@ -245,4 +328,4 @@ public class PlaceholderCommand extends AbstractCommand implements Listener {
     }
 
 
-}
+                }
